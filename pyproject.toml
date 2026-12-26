@@ -1,0 +1,12 @@
+[project]
+name = "comfyui-coinve-edit"
+description = "Pure ComfyUI V3 custom nodes for CoinVE-Edit compositional multi-instruction video editing."
+version = "0.1.0"
+license = { text = "MIT" }
+
+[project.urls]
+Repository = "https://github.com/coinve200k/CoinVE-200K"
+
+[tool.comfy]
+PublisherId = "local"
+DisplayName = "CoinVE-Edit"
