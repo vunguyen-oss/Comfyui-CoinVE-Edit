@@ -88,14 +88,6 @@ class CoinVEQwenVLLoader(io.ComfyNode):
                     optional=True,
                     tooltip="Optional absolute path overriding checkpoint_name.",
                 ),
-                io.Mask.Input(
-                    "mask",
-                    optional=True,
-                    tooltip=(
-                        "Optional user mask override ([H, W] or [T, H, W]) applied without re-running "
-                        "Qwen3-VL. Skips sigmoid so exact [0, 1] values stay intact."
-                    ),
-                ),
             ],
             outputs=[
                 CoinVEMLLMType.Output(id="coinve_mllm", display_name="coinve_mllm"),
