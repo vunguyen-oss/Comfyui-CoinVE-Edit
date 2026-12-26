@@ -4,13 +4,16 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import numpy as np
 import torch
+from PIL import Image, ImageOps
 from typing_extensions import override
 
 import comfy.model_management
 import comfy.model_sampling
 import comfy.patcher_extension
 import comfy.weight_adapter
+from comfy.ldm.wan.model import VaceWanModel
 from comfy_api.latest import ComfyAPISync, ComfyExtension, io
 
 from .coinve.checkpoints import (
@@ -644,23 +647,25 @@ class CoinVEApplyModel(io.ComfyNode):
 
         # 5. Register WrappersMP.DIFFUSION_MODEL wrapper (bypass text_embedding, inject
         #    vae_condition * sigma, run residual composite cross-attention).
-        wrapper = make_coinve_diffusion_wrapper(
-            vae_cond_weight=vae_cond_w,
-            vae_cond_bias=vae_cond_b,
-            source_latent_raw=coinve_data["source_latent"],
-            process_latent_in=patched.model.process_latent_in,
-            local_contexts=coinve_data["local_contexts"],
-            mask_entries=base_entries,
-            layer_alphas=layer_alphas,
-            alpha_scale=residual_alpha_scale,
-            residual_mode=residual_mode,
-            mask_postprocess_mode=mask_postprocess,
-            mask_threshold=mask_threshold,
-            mask_floor=mask_floor,
-            mask_dilate_px=mask_dilate_px,
-            interpolate_mode=interpolate_mode,
-            source_cond_strength=source_cond_strength,
-        )
+        wrapper_kwargs = {
+            "vae_cond_weight": vae_cond_w,
+            "vae_cond_bias": vae_cond_b,
+            "source_latent_raw": coinve_data["source_latent"],
+            "process_latent_in": patched.model.process_latent_in,
+            "local_contexts": coinve_data["local_contexts"],
+            "mask_entries": base_entries,
+            "layer_alphas": layer_alphas,
+            "alpha_scale": residual_alpha_scale,
+            "residual_mode": residual_mode,
+            "mask_postprocess_mode": mask_postprocess,
+            "mask_threshold": mask_threshold,
+            "mask_floor": mask_floor,
+            "mask_dilate_px": mask_dilate_px,
+            "interpolate_mode": interpolate_mode,
+            "source_cond_strength": source_cond_strength,
+        }
+        wrapper = make_coinve_diffusion_wrapper(**wrapper_kwargs)
+        patched.set_attachments("coinve_wrapper_kwargs", wrapper_kwargs)
         patched.remove_wrappers_with_key(
             comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL,
             "coinve_edit",
@@ -671,6 +676,181 @@ class CoinVEApplyModel(io.ComfyNode):
             wrapper,
         )
         return io.NodeOutput(patched)
+
+
+class CoinVEApplyVACE(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="CoinVEApplyVACE",
+            display_name="CoinVE Apply VACE Reference (Experimental)",
+            category="video/CoinVE-Edit",
+            is_experimental=True,
+            description=(
+                "Opt-in reference-image guidance for CoinVE-Edit using a Wan2.1-VACE-module-14B "
+                "loaded via KJNodes DiffusionModelLoaderKJ. Chain AFTER CoinVEApplyModel. "
+                "Prepends 1..N reference images as clean VACE slots with a neutral video body "
+                "so CoinVE keeps full control of source-video motion and masks. "
+                "Wire latent -> KSampler, then TrimVideoLatent(trim_amount=trim_latent) -> VAEDecode."
+            ),
+            inputs=[
+                io.Model.Input(
+                    "model",
+                    tooltip="VaceWanModel loaded with Wan2_1-VACE-module-14B and already passed through CoinVEApplyModel.",
+                ),
+                io.Vae.Input("vae", tooltip="Wan2.1 VAE."),
+                CoinVEDataType.Input("coinve_data"),
+                io.Image.Input(
+                    "reference_images",
+                    tooltip="One or more reference images [N, H, W, 3]. Each image becomes a prepended VACE ref frame.",
+                ),
+                io.Float.Input(
+                    "vace_strength",
+                    default=0.6,
+                    min=0.0,
+                    max=2.0,
+                    step=0.05,
+                    tooltip="Additive strength of VACE residual blocks (recommended starting range: 0.3-0.8).",
+                ),
+                io.Combo.Input(
+                    "ref_fit_mode",
+                    options=["pad_white", "center_crop"],
+                    default="pad_white",
+                    tooltip="pad_white preserves the entire subject without cropping; center_crop matches WanVaceToVideo.",
+                ),
+                io.Conditioning.Input(
+                    "vace_conditioning",
+                    optional=True,
+                    tooltip=(
+                        "Optional UMT5 CONDITIONING (from CLIPTextEncode, even empty '') so vace_blocks "
+                        "stay in their trained UMT5 space. Falls back to CoinVE's global_ctx if omitted."
+                    ),
+                ),
+            ],
+            outputs=[
+                io.Model.Output(id="model", display_name="model"),
+                io.Latent.Output(id="latent", display_name="latent"),
+                io.Int.Output(id="trim_latent", display_name="trim_latent"),
+            ],
+        )
+
+    @classmethod
+    def _fit_ref_image(cls, img_hwc: torch.Tensor, target_h: int, target_w: int, mode: str) -> torch.Tensor:
+        arr = (
+            (img_hwc[:, :, :3].detach().cpu().float().clamp(0.0, 1.0).numpy() * 255.0)
+            .round()
+            .clip(0, 255)
+            .astype("uint8")
+        )
+        pil = Image.fromarray(arr, mode="RGB")
+        if mode == "pad_white":
+            pil = ImageOps.pad(pil, (target_w, target_h), color=(255, 255, 255), centering=(0.5, 0.5))
+        elif mode == "center_crop":
+            pil = ImageOps.fit(pil, (target_w, target_h), centering=(0.5, 0.5))
+        else:
+            raise ValueError(f"Unknown ref_fit_mode: {mode!r}")
+        return torch.from_numpy(np.asarray(pil, dtype=np.float32) / 255.0).unsqueeze(0)
+
+    @classmethod
+    def execute(
+        cls,
+        model: Any,
+        vae: Any,
+        coinve_data: dict[str, Any],
+        reference_images: torch.Tensor,
+        vace_strength: float,
+        ref_fit_mode: str,
+        vace_conditioning: Any = None,
+    ) -> io.NodeOutput:
+        patched = model.clone()
+        if not isinstance(patched.model.diffusion_model, VaceWanModel):
+            raise TypeError(
+                "CoinVEApplyVACE requires a VaceWanModel. Load Wan2.1-T2V-14B together with "
+                "Wan2_1-VACE-module-14B_fp8_e4m3fn_scaled_KJ.safetensors via KJNodes DiffusionModelLoaderKJ."
+            )
+
+        base_kwargs = patched.get_attachment("coinve_wrapper_kwargs")
+        if base_kwargs is None:
+            raise ValueError(
+                "CoinVEApplyVACE must be connected AFTER CoinVE Apply Adapter & Residual Attention."
+            )
+
+        if reference_images.ndim != 4 or reference_images.shape[0] < 1:
+            raise ValueError(f"Expected reference_images [N, H, W, C], got shape {tuple(reference_images.shape)}")
+
+        num_frames = int(coinve_data["num_frames"])
+        height = int(coinve_data["height"])
+        width = int(coinve_data["width"])
+        t_lat = ((num_frames - 1) // 4) + 1
+        n_ref = int(reference_images.shape[0])
+
+        # 1. Encode each reference image as a clean prepended VACE frame ([1, 32, 1, H/8, W/8]).
+        ref_lat_chunks: list[torch.Tensor] = []
+        for i in range(n_ref):
+            ref_img = cls._fit_ref_image(reference_images[i], height, width, ref_fit_mode)
+            ref_raw = vae.encode(ref_img).detach().cpu().float()
+            ref_norm = patched.model.process_latent_in(ref_raw)
+            ref_32 = torch.cat([ref_norm, torch.zeros_like(ref_norm)], dim=1)
+            ref_lat_chunks.append(ref_32)
+        refs_32 = torch.cat(ref_lat_chunks, dim=2)  # [1, 32, n_ref, H/8, W/8]
+
+        # 2. Neutral video body (0.5 gray + mask=1.0) so CoinVE's vae_condition * sigma stays
+        #    in sole charge of source-video motion without double-conditioning conflict.
+        gray_video = torch.full((num_frames, height, width, 3), 0.5, dtype=torch.float32)
+        gray_raw = vae.encode(gray_video).detach().cpu().float()
+        gray_norm = patched.model.process_latent_in(gray_raw)
+        video_32 = torch.cat([gray_norm, gray_norm], dim=1)  # [1, 32, t_lat, H/8, W/8]
+
+        vf = torch.cat([refs_32, video_32], dim=2)  # [1, 32, n_ref + t_lat, H/8, W/8]
+        h_lat, w_lat = int(vf.shape[3]), int(vf.shape[4])
+        ref_mask = torch.zeros((1, 64, n_ref, h_lat, w_lat), dtype=torch.float32)
+        vid_mask = torch.ones((1, 64, t_lat, h_lat, w_lat), dtype=torch.float32)
+        vace_context = torch.cat([vf, torch.cat([ref_mask, vid_mask], dim=2)], dim=1)  # [1, 96, n_ref + t_lat, H/8, W/8]
+
+        vace_text_cond: torch.Tensor | None = None
+        if vace_conditioning is not None and len(vace_conditioning) > 0:
+            vace_text_cond = vace_conditioning[0][0].detach().cpu()
+        else:
+            logger.warning(
+                "[CoinVE-Edit] vace_conditioning not connected; falling back to CoinVE global_ctx "
+                "for vace_blocks (connecting UMT5 CLIPTextEncode is recommended for better fidelity)."
+            )
+
+        wrapper_kwargs = dict(base_kwargs)
+        wrapper_kwargs["vace_state"] = {
+            "vace_context": vace_context,
+            "vace_strength": float(vace_strength),
+            "vace_text_cond": vace_text_cond,
+            "num_ref_frames": n_ref,
+        }
+        wrapper = make_coinve_diffusion_wrapper(**wrapper_kwargs)
+        patched.set_attachments("coinve_wrapper_kwargs", wrapper_kwargs)
+        patched.remove_wrappers_with_key(
+            comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL,
+            "coinve_edit",
+        )
+        patched.add_wrapper_with_key(
+            comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL,
+            "coinve_edit",
+            wrapper,
+        )
+
+        out_latent = {
+            "samples": torch.zeros(
+                (1, 16, n_ref + t_lat, h_lat, w_lat),
+                device=comfy.model_management.intermediate_device(),
+            )
+        }
+        logger.info(
+            "[CoinVE-Edit] Attached VACE reference: n_ref=%d, t_lat=%d -> total=%d, strength=%.2f, fit=%s, umt5=%s",
+            n_ref,
+            t_lat,
+            n_ref + t_lat,
+            vace_strength,
+            ref_fit_mode,
+            vace_text_cond is not None,
+        )
+        return io.NodeOutput(patched, out_latent, n_ref)
 
 
 class CoinVEExtractMask(io.ComfyNode):
@@ -745,6 +925,7 @@ class CoinVEExtension(ComfyExtension):
             CoinVEEditRegions,
             CoinVEEncode,
             CoinVEApplyModel,
+            CoinVEApplyVACE,
             CoinVEExtractMask,
         ]
 
