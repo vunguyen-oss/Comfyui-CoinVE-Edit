@@ -255,7 +255,8 @@
         "trilinear",
         1.0,
         5.0,
-        ""
+        "",
+        1.0
       ]
     },
     {
@@ -279,7 +280,7 @@
         { "name": "trim_latent", "type": "INT", "links": [19], "slot_index": 2 }
       ],
       "properties": { "Node name for S&R": "CoinVEApplyVACE" },
-      "widgets_values": [0.6, "pad_white"]
+      "widgets_values": [0.3, "pad_white", false]
     },
     {
       "id": 14,

@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image, ImageOps
 from typing_extensions import override
 
@@ -29,6 +30,7 @@ from .coinve.residual_attn import make_coinve_diffusion_wrapper
 from .coinve.utils import (
     MASK_COLORS,
     build_global_prompt,
+    crop_and_resize_pil,
     images_tensor_to_resized_pil,
     normalize_user_mask,
     parse_prompts_list,
@@ -515,6 +517,19 @@ class CoinVEApplyModel(io.ComfyNode):
                         "Qwen3-VL. Skips sigmoid so exact [0, 1] values stay intact."
                     ),
                 ),
+                io.Float.Input(
+                    "source_cond_in_mask_scale",
+                    default=1.0,
+                    min=0.0,
+                    max=1.0,
+                    step=0.05,
+                    optional=True,
+                    tooltip=(
+                        "Multiplier on CoinVE's vae_condition * sigma residual INSIDE the mask union "
+                        "(1.0 = exact upstream parity; 0.0-0.4 suppresses the masked subject's silhouette "
+                        "for cleaner removals while keeping unmasked areas locked at 1.0)."
+                    ),
+                ),
             ],
             outputs=[
                 io.Model.Output(id="model", display_name="model"),
@@ -540,6 +555,7 @@ class CoinVEApplyModel(io.ComfyNode):
         sigma_shift: float,
         custom_checkpoint_path: str = "",
         mask: torch.Tensor | None = None,
+        source_cond_in_mask_scale: float = 1.0,
     ) -> io.NodeOutput:
         ckpt_path = resolve_coinve_checkpoint(checkpoint_name, custom_checkpoint_path)
         dit_sd = load_prefixed_tensors(
@@ -655,6 +671,7 @@ class CoinVEApplyModel(io.ComfyNode):
             "mask_dilate_px": mask_dilate_px,
             "interpolate_mode": interpolate_mode,
             "source_cond_strength": source_cond_strength,
+            "source_cond_in_mask_scale": source_cond_in_mask_scale,
         }
         wrapper = make_coinve_diffusion_wrapper(**wrapper_kwargs)
         patched.set_attachments("coinve_wrapper_kwargs", wrapper_kwargs)
@@ -698,11 +715,11 @@ class CoinVEApplyVACE(io.ComfyNode):
                 ),
                 io.Float.Input(
                     "vace_strength",
-                    default=0.6,
+                    default=0.3,
                     min=0.0,
                     max=2.0,
                     step=0.05,
-                    tooltip="Additive strength of VACE residual blocks (recommended starting range: 0.3-0.8).",
+                    tooltip="Additive strength of VACE residual blocks (recommended starting range: 0.1-0.4).",
                 ),
                 io.Combo.Input(
                     "ref_fit_mode",
@@ -717,6 +734,21 @@ class CoinVEApplyVACE(io.ComfyNode):
                         "Optional UMT5 CONDITIONING (from CLIPTextEncode, even empty '') so vace_blocks "
                         "stay in their trained UMT5 space. Falls back to CoinVE's global_ctx if omitted."
                     ),
+                ),
+                io.Boolean.Input(
+                    "use_masked_video_body",
+                    default=False,
+                    optional=True,
+                    tooltip=(
+                        "When true, builds VACE's video body from image with the masked region grayed out "
+                        "(0.5) and vid_mask=1 inside the mask / 0 outside, instead of an all-gray neutral body. "
+                        "Requires connecting image (e.g. CoinVEEncode.image)."
+                    ),
+                ),
+                io.Image.Input(
+                    "image",
+                    optional=True,
+                    tooltip="Optional source video frames (CoinVEEncode.image or raw frames), used only when use_masked_video_body=true.",
                 ),
             ],
             outputs=[
@@ -744,6 +776,29 @@ class CoinVEApplyVACE(io.ComfyNode):
         return torch.from_numpy(np.asarray(pil, dtype=np.float32) / 255.0).unsqueeze(0)
 
     @classmethod
+    def _align_source_video(
+        cls,
+        image: torch.Tensor,
+        num_frames: int,
+        target_h: int,
+        target_w: int,
+    ) -> torch.Tensor:
+        if image.ndim != 4 or image.shape[0] < num_frames:
+            raise ValueError(
+                f"image must be [T, H, W, 3] with T >= {num_frames} for use_masked_video_body=true "
+                f"(got shape {tuple(image.shape)})."
+            )
+        src = image[:num_frames, :, :, :3].detach().cpu().float().clamp(0.0, 1.0)
+        if src.shape[1] == target_h and src.shape[2] == target_w:
+            return src
+        out_np: list[np.ndarray] = []
+        for i in range(num_frames):
+            arr = (src[i].numpy() * 255.0).round().clip(0, 255).astype(np.uint8)
+            pil = crop_and_resize_pil(Image.fromarray(arr, mode="RGB"), target_h, target_w)
+            out_np.append(np.asarray(pil, dtype=np.float32) / 255.0)
+        return torch.from_numpy(np.stack(out_np, axis=0))
+
+    @classmethod
     def execute(
         cls,
         model: Any,
@@ -753,6 +808,8 @@ class CoinVEApplyVACE(io.ComfyNode):
         vace_strength: float,
         ref_fit_mode: str,
         vace_conditioning: Any = None,
+        use_masked_video_body: bool = False,
+        image: torch.Tensor | None = None,
     ) -> io.NodeOutput:
         patched = model.clone()
         if not isinstance(patched.model.diffusion_model, VaceWanModel):
@@ -786,17 +843,55 @@ class CoinVEApplyVACE(io.ComfyNode):
             ref_lat_chunks.append(ref_32)
         refs_32 = torch.cat(ref_lat_chunks, dim=2)  # [1, 32, n_ref, H/8, W/8]
 
-        # 2. Neutral video body (0.5 gray + mask=1.0) so CoinVE's vae_condition * sigma stays
-        #    in sole charge of source-video motion without double-conditioning conflict.
-        gray_video = torch.full((num_frames, height, width, 3), 0.5, dtype=torch.float32)
-        gray_raw = vae.encode(gray_video).detach().cpu().float()
-        gray_norm = patched.model.process_latent_in(gray_raw)
-        video_32 = torch.cat([gray_norm, gray_norm], dim=1)  # [1, 32, t_lat, H/8, W/8]
+        # 2. Video body: neutral all-gray (default) OR masked background + 0.5 gray inside mask (object removal).
+        body_mask_mean = 1.0
+        if use_masked_video_body:
+            if image is None:
+                raise ValueError(
+                    "use_masked_video_body=True requires connecting CoinVEEncode.image "
+                    "(or the source video frames) to the image input."
+                )
+            src_vid = cls._align_source_video(image, num_frames, height, width)
+            m_vid = (
+                process_mask_entries_to_grid(
+                    base_kwargs["mask_entries"],
+                    (num_frames, height, width),
+                    mode=base_kwargs["mask_postprocess_mode"],
+                    threshold=base_kwargs["mask_threshold"],
+                    floor=0.0,
+                    dilate_px=0,
+                    interpolate_mode=base_kwargs["interpolate_mode"],
+                )
+                .max(dim=0)
+                .values.clamp(0.0, 1.0)
+            )
+            body_mask_mean = float(m_vid.mean().item())
+            m_col = m_vid.unsqueeze(-1)
+            # Keep unmasked pixels in inactive; zero out masked pixels to 0.5 gray in both inactive and reactive
+            # so the removed subject silhouette does not leak into VACE's reactive stream.
+            inactive_px = (src_vid - 0.5) * (1.0 - m_col) + 0.5
+            reactive_px = torch.full_like(src_vid, 0.5)
+            inactive_norm = patched.model.process_latent_in(vae.encode(inactive_px).detach().cpu().float())
+            reactive_norm = patched.model.process_latent_in(vae.encode(reactive_px).detach().cpu().float())
+            video_32 = torch.cat([inactive_norm, reactive_norm], dim=1)  # [1, 32, t_lat, H/8, W/8]
+            vf = torch.cat([refs_32, video_32], dim=2)  # [1, 32, n_ref + t_lat, H/8, W/8]
+            h_lat, w_lat = int(vf.shape[3]), int(vf.shape[4])
+            m_px = (
+                m_vid.view(num_frames, h_lat, 8, w_lat, 8)
+                .permute(2, 4, 0, 1, 3)
+                .reshape(64, num_frames, h_lat, w_lat)
+            )
+            vid_mask = F.interpolate(m_px.unsqueeze(0), size=(t_lat, h_lat, w_lat), mode="nearest-exact")
+        else:
+            gray_video = torch.full((num_frames, height, width, 3), 0.5, dtype=torch.float32)
+            gray_raw = vae.encode(gray_video).detach().cpu().float()
+            gray_norm = patched.model.process_latent_in(gray_raw)
+            video_32 = torch.cat([gray_norm, gray_norm], dim=1)  # [1, 32, t_lat, H/8, W/8]
+            vf = torch.cat([refs_32, video_32], dim=2)  # [1, 32, n_ref + t_lat, H/8, W/8]
+            h_lat, w_lat = int(vf.shape[3]), int(vf.shape[4])
+            vid_mask = torch.ones((1, 64, t_lat, h_lat, w_lat), dtype=torch.float32)
 
-        vf = torch.cat([refs_32, video_32], dim=2)  # [1, 32, n_ref + t_lat, H/8, W/8]
-        h_lat, w_lat = int(vf.shape[3]), int(vf.shape[4])
         ref_mask = torch.zeros((1, 64, n_ref, h_lat, w_lat), dtype=torch.float32)
-        vid_mask = torch.ones((1, 64, t_lat, h_lat, w_lat), dtype=torch.float32)
         vace_context = torch.cat([vf, torch.cat([ref_mask, vid_mask], dim=2)], dim=1)  # [1, 96, n_ref + t_lat, H/8, W/8]
 
         vace_text_cond: torch.Tensor | None = None
@@ -834,13 +929,15 @@ class CoinVEApplyVACE(io.ComfyNode):
             )
         }
         logger.info(
-            "[CoinVE-Edit] Attached VACE reference: n_ref=%d, t_lat=%d -> total=%d, strength=%.2f, fit=%s, umt5=%s",
+            "[CoinVE-Edit] Attached VACE reference: n_ref=%d, t_lat=%d -> total=%d, strength=%.2f, fit=%s, umt5=%s, masked_body=%s (mask_mean=%.3f)",
             n_ref,
             t_lat,
             n_ref + t_lat,
             vace_strength,
             ref_fit_mode,
             vace_text_cond is not None,
+            use_masked_video_body,
+            body_mask_mean,
         )
         return io.NodeOutput(patched, out_latent, n_ref)
 

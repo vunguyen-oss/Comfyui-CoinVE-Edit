@@ -171,6 +171,7 @@ def make_coinve_diffusion_wrapper(
     mask_dilate_px: int = 0,
     interpolate_mode: str = "trilinear",
     source_cond_strength: float = 1.0,
+    source_cond_in_mask_scale: float = 1.0,
     vace_state: dict[str, Any] | None = None,
 ):
     """Build a WrappersMP.DIFFUSION_MODEL wrapper matching CoinVE's model_fn_wan_video.
@@ -291,6 +292,9 @@ def make_coinve_diffusion_wrapper(
         # Patchify + CoinVE source-video latent residual: x = patchify(x) + vae_condition(src) * sigma
         # When VACE prepends n_ref reference frames, inject source residual on video frames [n_ref:] only.
         x_patch = model.patch_embedding(x.float()).to(x.dtype)
+        grid_sizes = x_patch.shape[2:]
+        vid_grid_thw = (int(grid_sizes[0]) - n_ref, int(grid_sizes[1]), int(grid_sizes[2]))
+        ref_token_len = n_ref * int(grid_sizes[1]) * int(grid_sizes[2])
         if source_cond_strength != 0.0:
             src_lat = src_lat_norm.to(device=x.device, dtype=torch.float32)
             src_lat = comfy.ldm.common_dit.pad_to_patch_size(src_lat, model.patch_size)
@@ -310,6 +314,16 @@ def make_coinve_diffusion_wrapper(
                 else None
             )
             src_cond = F.conv3d(src_lat, cond_w, cond_b, stride=model.patch_size).to(x.dtype)
+            in_mask_scale = max(0.0, min(1.0, float(source_cond_in_mask_scale)))
+            if in_mask_scale < 1.0:
+                q_m_cpu = _get_q_mask(vid_grid_thw, bs)
+                union_m = (
+                    q_m_cpu.max(dim=1)
+                    .values.view(bs, 1, vid_grid_thw[0], vid_grid_thw[1], vid_grid_thw[2])
+                    .clamp(0.0, 1.0)
+                )
+                cond_scale = (1.0 - union_m * (1.0 - in_mask_scale)).to(device=x.device, dtype=x.dtype)
+                src_cond = src_cond * cond_scale
             # ComfyUI ModelSamplingDiscreteFlow passes timestep = sigma * 1000.0 for WAN21.
             sigma = (timestep.float() / 1000.0).to(device=x.device, dtype=x.dtype).view(-1, 1, 1, 1, 1)
             if n_ref > 0:
@@ -319,9 +333,6 @@ def make_coinve_diffusion_wrapper(
             else:
                 x_patch = x_patch + src_cond * (sigma * float(source_cond_strength))
 
-        grid_sizes = x_patch.shape[2:]
-        vid_grid_thw = (int(grid_sizes[0]) - n_ref, int(grid_sizes[1]), int(grid_sizes[2]))
-        ref_token_len = n_ref * int(grid_sizes[1]) * int(grid_sizes[2])
         tf_opts = dict(transformer_options)
         tf_opts["grid_sizes"] = grid_sizes
         tf_opts["total_blocks"] = len(model.blocks)
