@@ -20,8 +20,12 @@ ComfyUI V3 custom nodes (`comfy_api.latest`) for [**CoinVE-Edit**](https://githu
    - Place in `ComfyUI/models/diffusion_models/` and load with ComfyUI's `Load Diffusion Model` (`UNETLoader`).
 3. **Wan2.1 VAE**:
    - Place in `ComfyUI/models/vae/` and load with `Load VAE`.
-4. **Qwen3-VL-8B-Instruct**:
-   - Download [Qwen/Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct) locally (recommended) or pass `Qwen/Qwen3-VL-8B-Instruct` directly to `CoinVEQwenVLLoader`.
+4. **Qwen3-VL-8B-Instruct** (~16.3 GiB, all 13 files: 4 `.safetensors` shards + `.json` config/tokenizer/preprocessor files):
+   - Download [Qwen/Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct) into `ComfyUI/models/LLM/Qwen3-VL-8B-Instruct/` and pass that folder path to `qwen_model_path` in `CoinVEQwenVLLoader` (recommended so it doesn't download into the HuggingFace cache on your system drive).
+   - Alternatively, leave `qwen_model_path` as `Qwen/Qwen3-VL-8B-Instruct` to auto-download via HuggingFace Hub.
+5. **Optional — for `CoinVEApplyVACE` only**:
+   - `Wan2_1-VACE-module-14B_fp8_e4m3fn_scaled_KJ.safetensors` (~2.84 GiB) from [Kijai/WanVideo_comfy_fp8_scaled](https://huggingface.co/Kijai/WanVideo_comfy_fp8_scaled/tree/main/VACE) → `ComfyUI/models/diffusion_models/`
+   - `umt5_xxl_fp8_e4m3fn_scaled.safetensors` → `ComfyUI/models/text_encoders/` (recommended for `vace_conditioning`, type `wan`)
 
 ## Nodes
 1. **`CoinVE Qwen3-VL Loader`**: Loads Qwen3-VL-8B-Instruct, merges rank-256 MLLM LoRA, loads `video_queries`, `connector`, and `MaskHead`.
